@@ -167,7 +167,6 @@ cap = cv2.VideoCapture(0)
 
 total_frames = 0
 lookaway_frames = 0
-phone_frames = 0
 multi_face_frames = 0
 
 # === PRE-CALIBRATION TIMER AND MESSAGE ===
@@ -181,34 +180,108 @@ for i in range(5, 0, -1):
     cv2.waitKey(1000)
 
 # === CALIBRATION PHASE ===
-calibration_frames = []
 
-start_time = time.time()
-while time.time() - start_time < 3:
-    ret, frame = cap.read()
-    if not ret:
-        break
+def perform_calibration(duration=3, window_name="Proctoring System"):
+    """Collect head-pose samples for `duration` seconds. Returns (pitch_mean, yaw_mean) or None."""
+    samples = []
+    start_time = time.time()
+    while time.time() - start_time < duration and running:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-    height, width, _ = frame.shape
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        height, width, _ = frame.shape
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-    face_mesh_results = mp_face_mesh.process(rgb_frame)
-    if face_mesh_results.multi_face_landmarks:
-        landmarks = face_mesh_results.multi_face_landmarks[0].landmark
-        angles = estimate_head_pose(landmarks, width, height)
-        if angles:
-            pitch, yaw, _ = angles
-            calibration_frames.append((pitch, yaw))
+        face_mesh_results = mp_face_mesh.process(rgb_frame)
+        if face_mesh_results.multi_face_landmarks:
+            landmarks = face_mesh_results.multi_face_landmarks[0].landmark
+            angles = estimate_head_pose(landmarks, width, height)
+            if angles:
+                pitch, yaw, _ = angles
+                samples.append((pitch, yaw))
 
-    seconds_left = 3 - int(time.time() - start_time)
-    cv2.putText(frame, "Calibrating... Keep your face straight!", (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-    cv2.putText(frame, f"Seconds left: {seconds_left}", (50, 150), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
-    cv2.imshow("Proctoring System", frame)
-    cv2.waitKey(1)
+        seconds_left = max(0, duration - int(time.time() - start_time))
+        cv2.putText(frame, "Calibrating... Keep your face straight!", (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        cv2.putText(frame, f"Seconds left: {seconds_left}", (50, 150), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+        cv2.imshow(window_name, frame)
+        if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
+            return None
 
-if calibration_frames:
-    calibrated_pitch = np.mean([p[0] for p in calibration_frames])
-    calibrated_yaw = np.mean([p[1] for p in calibration_frames])
+    if samples:
+        pitch_mean = float(np.mean([s[0] for s in samples]))
+        yaw_mean = float(np.mean([s[1] for s in samples]))
+        return (pitch_mean, yaw_mean)
+    return None
+
+# Try initial calibration
+calib = perform_calibration(duration=3)
+
+# If initial calibration failed (no face/pose), warn the user and allow a retry
+if calib is None:
+    warn_duration = 8  # seconds to wait for user to fix position
+    warn_start = time.time()
+    print("⚠️ No valid face/pose detected during calibration. Please position your face in front of the camera.")
+
+    while time.time() - warn_start < warn_duration and running:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        cv2.putText(frame, "No face detected. Please position yourself for calibration.", (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        seconds_left = int(warn_duration - (time.time() - warn_start))
+        cv2.putText(frame, f"Retrying calibration in: {seconds_left}s", (50, 150), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+        cv2.imshow("Proctoring System", frame)
+        if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
+            break
+
+        # Quickly check if face appears during the warning period
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        face_mesh_results = mp_face_mesh.process(rgb_frame)
+        if face_mesh_results.multi_face_landmarks:
+            # Attempt calibration again immediately
+            calib = perform_calibration(duration=3)
+            break
+
+    # After warning/retry period, if still no calibration, fail
+    if calib is None:
+        error_msg = "❌ Calibration failed: no valid face/pose detected. Test will not start."
+        print(error_msg)
+
+        # Display the error message on-screen so the user can see it and decide to fix position or quit
+        display_start = time.time()
+        display_duration = 8  # seconds to show the error message
+        while time.time() - display_start < display_duration and running:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            h, w = frame.shape[:2]
+            # Draw a semi-transparent red box for visibility
+            overlay = frame.copy()
+            box_top = int(h * 0.3)
+            box_bottom = int(h * 0.7)
+            cv2.rectangle(overlay, (0, box_top), (w, box_bottom), (0, 0, 255), -1)
+            alpha = 0.6
+            cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
+
+            # Show messages centered within the box
+            text_y = int(h * 0.5)
+            cv2.putText(frame, error_msg, (50, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+            cv2.putText(frame, "Please position your face and restart the test.", (50, text_y + 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1)
+            cv2.putText(frame, "Press 'q' or ESC to quit.", (50, text_y + 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+
+            cv2.imshow("Proctoring System", frame)
+            key = cv2.waitKey(100) & 0xFF
+            if key in (ord('q'), 27):
+                break
+
+        cap.release()
+        cv2.destroyAllWindows()
+        sys.exit(1)
+
+# Successful calibration
+calibrated_pitch, calibrated_yaw = calib
+print(f"✅ Calibration complete. Pitch={calibrated_pitch:.2f}, Yaw={calibrated_yaw:.2f}")
 
 # === MAIN MONITORING LOOP ===
 start_session_time = time.time()
@@ -303,7 +376,8 @@ while cap.isOpened() and running:
                 if is_cheating:
                     cheating_detected = True
                     if cls == "cell phone":
-                        phone_detected = True
+                        # Count detections of the specific 'cell phone' class directly
+                        phone_detected_count += 1
 
     # Display cheating alerts
     if cheating_detected:
@@ -319,10 +393,6 @@ while cap.isOpened() and running:
             color = (0, 0, 255) if obj['is_cheating'] else (0, 255, 0)
             cv2.putText(frame, text, (50, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
             y_pos += 30
-
-    if phone_detected:
-        phone_detected_count += 1
-        phone_frames += 1
 
     # Display instructions on frame
     cv2.putText(frame, "Press 'q' to quit, 's' to save screenshot", (10, height - 30), 
@@ -354,13 +424,13 @@ while cap.isOpened() and running:
 cap.release()
 if total_frames > 0:
     lookaway_pct = 100 * lookaway_frames / total_frames
-    phone_pct = 100 * phone_frames / total_frames
+    phone_pct = 100 * phone_detected_count / total_frames
     multi_face_pct = 100 * multi_face_frames / total_frames
 
     print("=== ENHANCED EXAM MONITORING SUMMARY ===")
     print(f"Total frames: {total_frames}")
     print(f"Lookaway: {lookaway_frames} frames ({lookaway_pct:.2f}%)")
-    print(f"Phone detected: {phone_frames} frames ({phone_pct:.2f}%)")
+    print(f"Phone detected: {phone_detected_count} frames ({phone_pct:.2f}%)")
     print(f"Multiple faces: {multi_face_frames} frames ({multi_face_pct:.2f}%)")
     print("\n📋 Monitored Object Categories:")
     print(f"✅ Allowed objects: {', '.join(ALLOWED_OBJECTS.keys())}")
